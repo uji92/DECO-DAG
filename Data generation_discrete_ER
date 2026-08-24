@@ -1,0 +1,52 @@
+def data_gen(n_nodes, edge_prob,n_observations):
+    G = nx.erdos_renyi_graph(n=n_nodes, p=edge_prob, seed=seed)
+    noise_prob = 0.05
+    adj_matrix = nx.to_numpy_array(G)
+    # Initialize a base probability for each node
+    base_latent_state = np.random.binomial(1, 0.3, size=n_nodes)
+
+    logits = np.dot(adj_matrix, base_latent_state) / np.max(adj_matrix)
+    observation_prob = 1 / (1 + np.exp(-logits))
+
+    observations = np.random.binomial(1, observation_prob, size=(n_observations, n_nodes))
+
+    # 4. Format dataset into a pandas DataFrame
+    columns = [f"Node_{i}" for i in range(n_nodes)]
+    dataset = pd.DataFrame(observations, columns=columns)
+    return dataset, G, adj_matrix
+import numpy as np
+import pandas as pd
+import networkx as nx
+
+def sample_random_dag(n_nodes, edge_prob, seed=None):
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(n_nodes)
+    A = np.zeros((n_nodes, n_nodes), dtype=int)
+
+    for i in range(n_nodes):
+        for j in range(i + 1, n_nodes):
+            if rng.random() < edge_prob:
+                A[order[i], order[j]] = 1
+
+    return A, order
+
+def generate_binary_data_from_dag(A, n_obs, seed=None, bias=-1.0, weight=2.5):
+    rng = np.random.default_rng(seed)
+    n_nodes = A.shape[0]
+    G = nx.DiGraph(A)
+    order = list(nx.topological_sort(G))
+
+    X = np.zeros((n_obs, n_nodes), dtype=int)
+
+    for t in range(n_obs):
+        for j in order:
+            parents = np.where(A[:, j] == 1)[0]
+            eta = bias
+            if len(parents) > 0:
+                eta += weight * X[t, parents].sum()
+
+            p = 1 / (1 + np.exp(-eta))
+            X[t, j] = rng.binomial(1, p)
+
+    columns = [f"X{i}" for i in range(n_nodes)]
+    return pd.DataFrame(X, columns=columns), G
