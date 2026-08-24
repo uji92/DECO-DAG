@@ -1,0 +1,30 @@
+from pgmpy.estimators import  BicScore
+def dag_metrics(A_true, A_pred):
+    """
+    Directed-edge metrics over all ordered pairs i != j.
+    """
+    assert A_true.shape == A_pred.shape
+    d = A_true.shape[0]
+
+    mask = ~np.eye(d, dtype=bool)
+    y_true = A_true[mask].astype(int)
+    y_pred = A_pred[mask].astype(int)
+
+    TP = np.sum((y_true == 1) & (y_pred == 1))
+    FP = np.sum((y_true == 0) & (y_pred == 1))
+    FN = np.sum((y_true == 1) & (y_pred == 0))
+    TN = np.sum((y_true == 0) & (y_pred == 0))
+
+    TPR = TP / (TP + FN) if (TP + FN) > 0 else 0.0
+    FPR = FP / (FP + TN) if (FP + TN) > 0 else 0.0
+    FDR = FP / (TP + FP) if (TP + FP) > 0 else 0.0
+
+    return {
+        "TP": int(TP),
+        "FP": int(FP),
+        "FN": int(FN),
+        "TN": int(TN),
+        "TPR": TPR,
+        "FPR": FPR,
+        "FDR": FDR,
+    }
