@@ -1,0 +1,116 @@
+import numpy as np
+import pandas as pd
+
+def discretize_continuous_data(df, max_dev):
+    """
+    Discretize continuous data column-wise using Duong-style binning.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Continuous-valued data.
+    max_dev : int
+        Number of standard deviations used to define the central range.
+        Values outside mean ± max_dev * std are grouped into tail bins.
+
+    Returns
+    -------
+    disc_df : pd.DataFrame
+        Discretized integer-coded data.
+    bin_info : dict
+        Dictionary mapping each column name to its bin edges.
+    """
+    if not isinstance(df, pd.DataFrame):
+        df = pd.DataFrame(df)
+
+    disc_df = pd.DataFrame(index=df.index)
+    bin_info = {}
+
+    n_bins = 4 * max_dev + 1  # Duong-style rule
+
+    for col in df.columns:
+        x = df[col].astype(float).to_numpy()
+
+        mu = np.nanmean(x)
+        sigma = np.nanstd(x)
+
+        # Handle constant / nearly constant columns
+        if not np.isfinite(sigma) or sigma < 1e-12:
+            disc_df[col] = 0
+            bin_info[col] = np.array([-np.inf, np.inf])
+            continue
+
+        lower = mu - max_dev * sigma
+        upper = mu + max_dev * sigma
+
+        # Equal-width bins over the central range
+        edges = np.linspace(lower, upper, n_bins + 1)
+
+        # Extend outer edges to absorb outliers
+        edges[0] = -np.inf
+        edges[-1] = np.inf
+
+        # Digitize into integer bins 0, 1, ..., n_bins-1
+        # right=False means bins are [edge_i, edge_{i+1})
+        codes = np.digitize(x, edges[1:-1], right=False)
+
+        disc_df[col] = codes.astype(int)
+        bin_info[col] = edges
+
+    return disc_df, bin_info
+
+
+
+def sample_random_dag(n_nodes, edge_prob, seed=None):
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(n_nodes)
+    A = np.zeros((n_nodes, n_nodes), dtype=int)
+
+    for i in range(n_nodes):
+        for j in range(i + 1, n_nodes):
+            if rng.random() < edge_prob:
+                A[order[i], order[j]] = 1
+
+    return A, order
+
+
+def generate_continuous_data_from_dag(
+    A,
+    n_obs,
+    seed=None,
+    weight_low=0.5,
+    weight_high=2.0,
+    noise_scale=1.0,
+    nonlinear=True,
+):
+    rng = np.random.default_rng(seed)
+    n_nodes = A.shape[0]
+    G = nx.DiGraph(A)
+    order = list(nx.topological_sort(G))
+
+    # Random edge weights
+    W = np.zeros_like(A, dtype=float)
+    edge_idx = np.where(A == 1)
+    W[edge_idx] = rng.uniform(weight_low, weight_high, size=len(edge_idx[0]))
+    signs = rng.choice([-1.0, 1.0], size=len(edge_idx[0]))
+    W[edge_idx] *= signs
+
+    X = np.zeros((n_obs, n_nodes), dtype=float)
+
+    for t in range(n_obs):
+        for j in order:
+            parents = np.where(A[:, j] == 1)[0]
+
+            if len(parents) == 0:
+                mu = 0.0
+            else:
+                pa_vals = X[t, parents]
+                mu = np.dot(pa_vals, W[parents, j])
+
+                if nonlinear:
+                    mu = np.tanh(mu)
+
+            X[t, j] = mu + rng.normal(0.0, noise_scale)
+
+    columns = [f"X{i}" for i in range(n_nodes)]
+    return pd.DataFrame(X, columns=columns), G, W
