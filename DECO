@@ -1,0 +1,201 @@
+sizes = np.array([25, 50])
+all_results = {}
+start = time.time()
+for num in sizes:
+    print(f"n = {num}")
+
+    results_num = np.zeros((50, 3))
+
+    for qq in range(50):
+        seed = qq
+        A_true, order = sample_random_dag(
+            num,
+            0.05,
+            seed=seed
+        )
+
+        data, G = generate_binary_data_from_dag(
+            A_true,
+            10000,
+            seed=seed,
+            bias=-1.0,
+            weight=2.5
+        )
+
+        # Use string labels instead of integer node objects to match the DataFrame columns
+        node_names = list(data.columns)
+
+        nodes = {name: GraphNode(name) for name in node_names}
+        G_true = GeneralGraph(list(nodes.values()))
+
+        for u, v in G.edges():
+            G_true.add_directed_edge(nodes[f"X{u}"], nodes[f"X{v}"])
+
+        true_nodes = {
+            name: GraphNode(str(name))
+            for name in node_names
+        }
+
+        G_true_dag = Dag(
+            [true_nodes[name] for name in node_names]
+        )
+
+        for u, v in G.edges():
+            G_true_dag.add_directed_edge(
+                true_nodes[f"X{u}"],
+                true_nodes[f"X{v}"]
+            )
+
+        G_true_cpdag = dag2cpdag(G_true_dag)
+
+        # Column order must correspond to A_true
+        X = data.to_numpy(dtype=int)
+        code_data = data
+
+        d = code_data.shape[1]
+
+        MI = calculate_pairwise_mi(code_data)
+
+        delI = np.max(MI) * 0.1
+        delI_relaxed = delI * 0.1
+
+        skelMI = np.zeros((d, d))
+
+        # Initial MI skeleton
+        for i in range(d):
+            for j in range(i + 1, d):
+                if MI[i, j] > delI:
+                    skelMI[i, j] = MI[i, j]
+                    skelMI[j, i] = MI[i, j]
+
+        # Freeze the original detached-node list
+        detached_nodes = [
+            i for i in range(d)
+            if np.count_nonzero(skelMI[i, :]) == 0
+        ]
+
+        # Relaxed-MI recovery
+        for i in detached_nodes:
+            for j in range(d):
+                if i != j and MI[i, j] > delI_relaxed:
+                    skelMI[i, j] = MI[i, j]
+                    skelMI[j, i] = MI[i, j]
+
+        # Calculate directional evidence
+        MCD, S = directional_maxshift_score(
+            asia_data,
+            node_names,
+            p_min=0.01
+        )
+
+        MCD_array = np.nan_to_num(
+            np.asarray(MCD),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0
+        )
+
+        S_array = np.nan_to_num(
+            np.asarray(S),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0
+        )
+
+        # Retain evidence only for final skeleton edges
+        mask = skelMI > 0
+        M = np.where(mask, MCD_array, 0.0)
+        Sc = np.where(mask, S_array, 0.0)
+
+        # Row-normalized MCD, avoiding division by zero
+        row_max = np.max(M, axis=1, keepdims=True)
+
+        NMCD = np.divide(
+            M,
+            row_max,
+            out=np.zeros_like(M),
+            where=row_max > 0
+        )
+
+        NS = NMCD - NMCD.T
+
+        del1 = np.nanmax(NS)*0.25
+        del2 = np.nanmax(np.array(S))*0.50
+
+        directed = np.zeros((d, d), dtype=int)
+        ambi = np.zeros((d, d), dtype=int)
+
+        for i in range(d):
+            for j in range(i + 1, d):
+
+                if skelMI[i, j] <= 0:
+                    continue
+
+                if del1 > 0 and NS[i, j] >= del1:
+                    directed[i, j] = 1
+
+                elif del1 > 0 and NS[j, i] >= del1:
+                    directed[j, i] = 1
+
+                elif del2 > 0 and Sc[i, j] >= del2:
+                    directed[i, j] = 1
+
+                elif del2 > 0 and Sc[j, i] >= del2:
+                    directed[j, i] = 1
+
+                else:
+                    ambi[i, j] = 1
+                    ambi[j, i] = 1
+
+        forbidden_reverse = directed.T.astype(bool)
+
+
+        model, selected_parent_sets, parent_sets_idx, score = (
+            solve_ip_bic_gurobi(
+                data=code_data,
+                d=d,
+                node_labels=node_names,
+                skelMI=skelMI,
+                forbidden_reverse=forbidden_reverse,
+                max_parents=None,
+                threads=1,
+                mip_gap=1e-4,
+                time_limit=None,
+                seed=123,
+                output=False,
+                gurobi_env=gurobi_env
+            )
+        )
+        pred_adj = np.zeros((d, d), dtype=int)
+        label_to_idx = {label: i for i, label in enumerate(node_names)}
+        for child_label, parents in selected_parent_sets.items():
+            child_idx = label_to_idx[child_label]
+            for p_label in parents:
+                parent_idx = label_to_idx[p_label]
+                pred_adj[parent_idx, child_idx] = 1
+        G_est = selected_parent_sets_to_graph(selected_parent_sets, node_names)
+        G_est_dag = selected_parent_sets_to_dag(
+            selected_parent_sets,
+            node_names
+        )
+
+        # Existing DAG-level DECO evaluation
+        dag_shd = SHD(G_true_dag, G_est_dag).get_shd()
+
+        # Common comparison with PC and GES
+        G_est_cpdag = dag2cpdag(G_est_dag)
+
+        cpdag_result = cpdag_metrics(
+            G_true_cpdag,
+            G_est_cpdag
+        )
+
+        results_num[qq, 0] = cpdag_result["SHD_CPDAG"]
+        results_num[qq, 1] = cpdag_result["Skel_FDR"]
+        results_num[qq, 2] = cpdag_result["Skel_TPR"]
+        print(results_num[qq, :])
+
+    all_ges_results[num] = results_num
+
+end = time.time()
+print(end - start)
