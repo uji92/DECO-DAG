@@ -83,7 +83,7 @@ for num in sizes:
 
         # Calculate directional evidence
         MCD, S = directional_maxshift_score(
-            asia_data,
+            code_data,
             node_names,
             p_min=0.01
         )
@@ -119,8 +119,8 @@ for num in sizes:
 
         NS = NMCD - NMCD.T
 
-        del1 = np.nanmax(NS)*0.25
-        del2 = np.nanmax(np.array(S))*0.50
+        del1 = np.nanmax(NS)*0.5
+        del2 = np.nanmax(np.array(S))*0.250
 
         directed = np.zeros((d, d), dtype=int)
         ambi = np.zeros((d, d), dtype=int)
@@ -195,7 +195,7 @@ for num in sizes:
         results_num[qq, 2] = cpdag_result["Skel_TPR"]
         print(results_num[qq, :])
 
-    all_ges_results[num] = results_num
+    all_results[num] = results_num
 
 end = time.time()
 print(end - start)
