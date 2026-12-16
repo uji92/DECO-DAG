@@ -1,0 +1,83 @@
+def calculate_pairwise_mi(df):
+    """
+    Calculates pairwise mutual information for all columns in a DataFrame,
+    assuming all variables are discrete/categorical.
+    """
+    # Get the column names
+    cols = df.columns
+    d = df.shape[1]
+    # Initialize a DataFrame with zeros to store MI values
+    # mi_matrix = pd.DataFrame(index=cols, columns=cols, dtype=float)
+    mi_matrix = np.zeros((d,d))
+
+    # Loop through each pair of columns
+    for i in range(d):
+        for j in range(i+1, d):
+            col1 = cols[i]
+            col2 = cols[j]
+            # Calculate mutual information score between the two columns
+            # mutual_info_score is suitable for discrete labels/variables
+            mi_score = mutual_info_score(df[col1], df[col2])
+            mi_matrix[i,j] = mi_score
+            mi_matrix[j,i] = mi_score
+            # mi_matrix.loc[col2, col1] = mi_score # MI is symmetric
+
+    return mi_matrix
+import numpy as np
+import pandas as pd
+
+def _hellinger_between_vecs(a, b):
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    return np.sqrt(0.5 * np.sum((np.sqrt(a) - np.sqrt(b))**2))
+def maxshift_pair(df, X, Y, p_min=0.01, alpha=1e-12):
+    """
+    MaxShift(X -> Y) = max_x TV( P(Y|X=x), P(Y) ), ignoring x with P(x)<p_min
+    - df: DataFrame
+    - X, Y: column names (strings)
+    - returns: (maxshift_value, info_dict)
+       info_dict[x] = (p_x, tv_x, p_y_given_x array)
+    """
+    tmp = df[[X, Y]].dropna().copy()
+    N = len(tmp)
+    if N == 0:
+        return 0.0, {}
+    x_vals = sorted(tmp[X].unique().tolist())
+    y_vals = sorted(tmp[Y].unique().tolist())
+    # marginal P(Y)
+    py = tmp[Y].value_counts(normalize=True).reindex(y_vals, fill_value=0.0).values
+    info = {}
+    tvs = []
+    for x in x_vals:
+        sub = tmp[tmp[X] == x]
+        px = len(sub) / N
+        if px < p_min:
+            info[x] = (float(px), 0.0, None)
+            continue
+        # P(Y|X=x) (empirical)
+        pyx = sub[Y].value_counts(normalize=True).reindex(y_vals, fill_value=0.0).values
+        tv = _hellinger_between_vecs(pyx, py)
+        tvs.append(tv)
+        info[x] = (float(px), float(tv), pyx)
+    if len(tvs) == 0:
+        return 0.0, info
+    return float(max(tvs)), info
+
+def maxshift_matrix(df, cols, p_min=0.01):
+
+    cols = list(cols)
+    M = pd.DataFrame(0.0, index=cols, columns=cols, dtype=float)
+    for X in cols:
+        for Y in cols:
+            if X == Y:
+                M.loc[X, Y] = 0.0
+            else:
+                val, _ = maxshift_pair(df, X, Y, p_min=p_min)
+                M.loc[X, Y] = val
+    return M
+
+def directional_maxshift_score(df, cols, p_min=0.01):
+
+    M = maxshift_matrix(df, cols, p_min=p_min)
+    Score = M - M.T
+    return M, Score
