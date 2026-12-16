@@ -1,0 +1,285 @@
+def solve_ip_bic_gurobi(
+    data,
+    d,
+    node_labels,
+    skelMI,
+    forbidden_reverse,
+    max_parents=None,       # None means no explicit parent limit
+    threads=1,
+    mip_gap=1e-4,
+    time_limit=None,
+    seed=123,
+    output=False,
+    max_cut_rounds=10000, gurobi_env=None
+):
+    """
+    Solve DECO's restricted parent-set BIC optimization using Gurobi.
+
+    The search space is restricted by:
+        1. the MI skeleton;
+        2. the forbidden-reverse matrix.
+
+    No directional score is added to the objective.
+    """
+
+    node_labels = list(node_labels)
+    node_idx = list(range(d))
+
+    idx_to_label = {
+        i: node_labels[i]
+        for i in node_idx
+    }
+
+    # ---------------------------------------------------------
+    # 1. Construct admissible parents
+    # ---------------------------------------------------------
+
+    allowed_parents = {}
+
+    for child_idx in node_idx:
+        allowed_parents[child_idx] = [
+            parent_idx
+            for parent_idx in node_idx
+            if (
+                parent_idx != child_idx
+                and skelMI[parent_idx, child_idx] > 0
+                and not forbidden_reverse[parent_idx, child_idx]
+            )
+        ]
+
+    # ---------------------------------------------------------
+    # 2. Generate candidate parent sets
+    # ---------------------------------------------------------
+
+    parent_sets_idx = {}
+
+    for child_idx in node_idx:
+
+        candidates = allowed_parents[child_idx]
+
+        if max_parents is None:
+            largest_set = len(candidates)
+        else:
+            largest_set = min(max_parents, len(candidates))
+
+        parent_sets = []
+
+        for set_size in range(largest_set + 1):
+            parent_sets.extend(
+                tuple(parent_set)
+                for parent_set in itertools.combinations(
+                    candidates,
+                    set_size
+                )
+            )
+
+        parent_sets_idx[child_idx] = parent_sets
+
+    # ---------------------------------------------------------
+    # 3. Compute local BIC scores
+    # ---------------------------------------------------------
+
+    score = {}
+
+    for child_idx in node_idx:
+
+        child_label = idx_to_label[child_idx]
+
+        for parent_set in parent_sets_idx[child_idx]:
+
+            parent_labels = tuple(
+                idx_to_label[parent_idx]
+                for parent_idx in parent_set
+            )
+
+            # Uses your already-defined working bic_score function.
+            score[(child_idx, parent_set)] = float(
+                bic_score(
+                    data,
+                    child_label,
+                    parent_labels
+                )
+            )
+
+    # ---------------------------------------------------------
+    # 4. Build the Gurobi model
+    # ---------------------------------------------------------
+
+    model = gp.Model("DECO_BIC")
+
+    model.Params.OutputFlag = 1 if output else 0
+    model.Params.Threads = threads
+    model.Params.MIPGap = mip_gap
+    model.Params.Seed = seed
+
+    if time_limit is not None:
+        model.Params.TimeLimit = time_limit
+
+    # z[child, position] = 1 if that parent set is selected
+    z = {}
+
+    for child_idx in node_idx:
+        for set_position, parent_set in enumerate(
+            parent_sets_idx[child_idx]
+        ):
+            z[(child_idx, set_position)] = model.addVar(
+                vtype=GRB.BINARY,
+                name=f"z_{child_idx}_{set_position}"
+            )
+
+    model.update()
+
+    # Exactly one parent set for each node
+    for child_idx in node_idx:
+        model.addConstr(
+            gp.quicksum(
+                z[(child_idx, set_position)]
+                for set_position in range(
+                    len(parent_sets_idx[child_idx])
+                )
+            ) == 1,
+            name=f"one_parent_set_{child_idx}"
+        )
+
+    # BIC-only objective
+    model.setObjective(
+        gp.quicksum(
+            score[(child_idx, parent_set)]
+            * z[(child_idx, set_position)]
+            for child_idx in node_idx
+            for set_position, parent_set in enumerate(
+                parent_sets_idx[child_idx]
+            )
+        ),
+        GRB.MAXIMIZE
+    )
+
+    # ---------------------------------------------------------
+    # Helper: recover selected parent sets by index
+    # ---------------------------------------------------------
+
+    def recover_selected_sets():
+
+        selected = {}
+
+        for child_idx in node_idx:
+
+            selected_position = max(
+                range(len(parent_sets_idx[child_idx])),
+                key=lambda position:
+                    z[(child_idx, position)].X
+            )
+
+            selected[child_idx] = parent_sets_idx[
+                child_idx
+            ][selected_position]
+
+        return selected
+
+    # ---------------------------------------------------------
+    # 5. Solve and iteratively eliminate cycles
+    # ---------------------------------------------------------
+
+    cut_round = 0
+    total_solver_runtime = 0.0
+
+    while True:
+
+        model.optimize()
+        total_solver_runtime += model.Runtime
+
+        if model.Status != GRB.OPTIMAL:
+            status_name = {
+                GRB.TIME_LIMIT: "TIME_LIMIT",
+                GRB.INFEASIBLE: "INFEASIBLE",
+                GRB.INTERRUPTED: "INTERRUPTED",
+                GRB.SUBOPTIMAL: "SUBOPTIMAL"
+            }.get(model.Status, str(model.Status))
+
+            raise RuntimeError(
+                "DECO Gurobi optimization did not reach an "
+                f"optimal solution. Status: {status_name}; "
+                f"solutions found: {model.SolCount}"
+            )
+
+        selected_idx = recover_selected_sets()
+
+        estimated_graph = nx.DiGraph()
+        estimated_graph.add_nodes_from(node_idx)
+
+        for child_idx, parent_set in selected_idx.items():
+            for parent_idx in parent_set:
+                estimated_graph.add_edge(
+                    parent_idx,
+                    child_idx
+                )
+
+        try:
+            cycle_edges = nx.find_cycle(
+                estimated_graph,
+                orientation="original"
+            )
+
+        except nx.NetworkXNoCycle:
+            break
+
+        if cut_round >= max_cut_rounds:
+            raise RuntimeError(
+                "Maximum cycle-cut rounds reached."
+            )
+
+        # nx.find_cycle returns (parent, child, direction)
+        cycle_edges = [
+            (edge[0], edge[1])
+            for edge in cycle_edges
+        ]
+
+        # At least one edge in this detected cycle must be absent.
+        cycle_expression = gp.quicksum(
+            z[(child_idx, set_position)]
+            for parent_idx, child_idx in cycle_edges
+            for set_position, parent_set in enumerate(
+                parent_sets_idx[child_idx]
+            )
+            if parent_idx in parent_set
+        )
+
+        model.addConstr(
+            cycle_expression <= len(cycle_edges) - 1,
+            name=f"cycle_cut_{cut_round}"
+        )
+
+        cut_round += 1
+
+    # ---------------------------------------------------------
+    # 6. Recover the final labeled parent sets
+    # ---------------------------------------------------------
+
+    selected_idx = recover_selected_sets()
+
+    selected_parent_sets = {}
+
+    for child_idx, parent_set in selected_idx.items():
+
+        child_label = idx_to_label[child_idx]
+
+        selected_parent_sets[child_label] = tuple(
+            idx_to_label[parent_idx]
+            for parent_idx in parent_set
+        )
+
+    # Store diagnostics without changing your return structure
+    model._deco_solver_runtime = total_solver_runtime
+    model._deco_cycle_cuts = cut_round
+    model._deco_objective = model.ObjVal
+    model._deco_num_parent_sets = sum(
+        len(parent_sets_idx[child_idx])
+        for child_idx in node_idx
+    )
+
+    return (
+        model,
+        selected_parent_sets,
+        parent_sets_idx,
+        score
+    )
